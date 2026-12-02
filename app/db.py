@@ -18,7 +18,6 @@ def init_db() -> None:
     from app.models import Base
     Base.metadata.create_all(bind=engine)
 
-@contextmanager
 def get_db() -> Session:
     """Dependency for FastAPI: yields a DB session."""
     db = SessionLocal()

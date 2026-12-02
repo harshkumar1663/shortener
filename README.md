@@ -4,7 +4,7 @@
 
 Linkdrop turns long URLs into compact links and records click activity for analytics. The project is being developed as a practical backend engineering exercise: start with a small, testable FastAPI service, then add caching, rate limiting, resilient event ingestion, and cloud deployment as distinct, measurable steps.
 
-> **Project status:** The FastAPI and SQLAlchemy MVP is implemented. Neon, Upstash, the buffered click pipeline, and hosted deployment are the next milestones; they are not represented as live features yet.
+> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching. Neon, the buffered click pipeline, and hosted deployment remain planned milestones.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -22,6 +22,8 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 - Query click summaries, daily activity, referrers, and paginated click details.
 - Validate submitted URLs with Pydantic's `HttpUrl` type and reject selected local host addresses when debug mode is disabled.
 - Run against SQLite by default, with the database URL configurable for other SQLAlchemy-supported databases.
+- Cache short-code lookups in Upstash Redis with a configurable TTL; cache operations fail open so Redis errors fall back to the database.
+- Invalidate a short-code cache entry when its link is deleted.
 - Run the API in a Docker container as a non-root user.
 - Exercise API behavior using pytest and an isolated in-memory SQLite database.
 
@@ -29,13 +31,13 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 
 ```mermaid
 flowchart LR
-    Client -->|create link| API[FastAPI]
-    Client -->|open short link| API
-    API -->|URL and click records| DB[(SQLAlchemy database)]
+    Client -->|create, open, or delete link| API[FastAPI]
+    API -->|lookup URL| Cache[(Upstash Redis)]
+    API -->|cache miss, click count, and analytics| DB[(SQLAlchemy database)]
     API -->|analytics queries| DB
 ```
 
-The current redirect path writes click data to the database before returning the redirect. The planned architecture introduces a Redis event buffer so the redirect can return without waiting for analytics persistence.
+Redirects check Redis for the code-to-URL mapping first and populate the cache after a database lookup. Click counts and analytics are still written to the database on every successful redirect, including cache hits, so caching currently avoids fetching the original URL from the database but does not remove the database write from the redirect path. Redis read, write, and delete errors are swallowed, allowing database fallback where possible.
 
 ## API
 
@@ -46,11 +48,24 @@ Routes currently use the `/api` prefix.
 | `POST` | `/api/shorten` | Create a short link from `{"original_url":"https://example.com"}` |
 | `GET` | `/api/{short_code}` | Record a click and redirect to the original URL |
 | `GET` | `/api/info/{short_code}` | Retrieve link details and click count |
+| `DELETE` | `/api/delete/{short_code}` | Delete a short link and invalidate its cache entry |
 | `GET` | `/api/analytics/{short_code}/summary` | Get totals, time windows, daily counts, and top referrers |
 | `GET` | `/api/analytics/{short_code}/clicks` | Retrieve paginated click details |
 | `GET` | `/health` | Basic service health response |
 
 The current redirect uses HTTP `307`. The deployment plan calls for a `302` redirect and a `/healthz` health-check path; those changes are still outstanding.
+
+## Redis configuration
+
+The cache uses Upstash Redis over its REST API. Set these environment variables in `.env` or the deployment environment:
+
+```dotenv
+UPSTASH_REDIS_REST_URL=https://your-database.upstash.io
+UPSTASH_REDIS_REST_TOKEN=your-token
+CACHE_TTL=3600
+```
+
+`CACHE_TTL` is in seconds and defaults to one hour. The cache key format is `url:<short_code>`. Redis credentials are optional for application startup, but caching will not work without valid Upstash REST credentials. Redis client failures are ignored by the cache helpers.
 
 ## Run locally
 
@@ -84,7 +99,7 @@ The roadmap deliberately adds one operational concern at a time, then measures t
 | Milestone | Planned work | Evidence to capture |
 | --- | --- | --- |
 | **12 · Deploy early** | Add PostgreSQL migrations with Alembic; deploy the Dockerized API to Render; connect Neon Postgres. | Successful hosted health check and migration strategy |
-| **13 · Cache redirects** | Cache code-to-URL lookups in Upstash Redis, with TTL and invalidation behavior. | Cache hit rate and cold/warm latency |
+| **13 · Cache redirects** | Measure and refine the implemented Upstash URL cache, including TTL and invalidation behavior. | Cache hit rate and cold/warm latency |
 | **14 · Protect creation** | Add an atomic Redis rate limiter and `429` responses with `Retry-After`; document trusted proxy IP handling. | Rate-limit behavior under repeated requests |
 | **15 · Buffer click events** | Enqueue click events in Redis; add a token-protected `/internal/flush` batch endpoint and scheduled trigger. | Failure-path test and documented at-least-once delivery semantics |
 | **16 · Explain analytics** | Add focused statistics queries and inspect query plans and indexes. | `EXPLAIN ANALYZE` notes and query measurements |
@@ -106,7 +121,7 @@ Render, Neon, Upstash, and an external scheduler are the selected deployment com
 ## Design decisions and tradeoffs
 
 - **Random codes with collision checks:** Six characters from letters and digits provide compact links without exposing sequential database IDs. The current code checks for collisions before insertion and caps retries; a database uniqueness constraint remains the final safety net to add.
-- **Analytics alongside redirects for now:** This keeps the MVP straightforward, but makes redirect latency depend on a database write. Redis buffering is the planned improvement, with a processing-list pattern to avoid dropping events on flush failures.
+- **Analytics alongside redirects for now:** Click counts and analytics still require a database write on each redirect, even when the URL mapping comes from Redis. Redis buffering is the planned improvement, with a processing-list pattern to avoid dropping events on flush failures.
 - **Hashed IP field:** The current implementation stores a shortened SHA-256 digest rather than a plain IP. This is pseudonymization, not anonymization; retention and privacy policy still need explicit decisions before a public launch.
 - **Migrations before managed Postgres:** The MVP currently creates tables on application startup. Alembic migrations are planned before adopting Neon so schema changes can be applied deliberately.
 
@@ -134,7 +149,7 @@ requirements.txt
 
 ## Next checkpoint
 
-Replace startup table creation with Alembic migrations, add PostgreSQL driver support, and deploy the first Render instance backed by Neon. After that, capture a real baseline for redirect latency before adding Redis caching.
+Replace startup table creation with Alembic migrations, add PostgreSQL driver support, and deploy the first Render instance backed by Neon. Then measure redirect latency and cache behavior against the deployed services.
 
 ---
 

@@ -4,3 +4,4 @@ sqlalchemy==2.0.30
 pydantic==2.7.4
 pydantic-settings==2.3.3
 python-dotenv==1.0.1
+upstash-redis==1.10.0
