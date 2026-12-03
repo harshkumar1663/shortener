@@ -4,7 +4,7 @@
 
 Linkdrop turns long URLs into compact links and records click activity for analytics. The project is being developed as a practical backend engineering exercise: start with a small, testable FastAPI service, then add caching, rate limiting, resilient event ingestion, and cloud deployment as distinct, measurable steps.
 
-> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching. Neon, the buffered click pipeline, and hosted deployment remain planned milestones.
+> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching and rate limiting on link creation. Neon, the buffered click pipeline, and hosted deployment remain planned milestones.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -24,6 +24,7 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 - Run against SQLite by default, with the database URL configurable for other SQLAlchemy-supported databases.
 - Cache short-code lookups in Upstash Redis with a configurable TTL; cache operations fail open so Redis errors fall back to the database.
 - Invalidate a short-code cache entry when its link is deleted.
+- Limit link creation to five requests per client IP per fixed 60-second window, using an atomic Redis counter.
 - Run the API in a Docker container as a non-root user.
 - Exercise API behavior using pytest and an isolated in-memory SQLite database.
 
@@ -32,7 +33,7 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 ```mermaid
 flowchart LR
     Client -->|create, open, or delete link| API[FastAPI]
-    API -->|lookup URL| Cache[(Upstash Redis)]
+    API -->|URL lookup and create limit counter| Cache[(Upstash Redis)]
     API -->|cache miss, click count, and analytics| DB[(SQLAlchemy database)]
     API -->|analytics queries| DB
 ```
@@ -45,7 +46,7 @@ Routes currently use the `/api` prefix.
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `POST` | `/api/shorten` | Create a short link from `{"original_url":"https://example.com"}` |
+| `POST` | `/api/shorten` | Create a short link (five requests per IP per 60-second window) |
 | `GET` | `/api/{short_code}` | Record a click and redirect to the original URL |
 | `GET` | `/api/info/{short_code}` | Retrieve link details and click count |
 | `DELETE` | `/api/delete/{short_code}` | Delete a short link and invalidate its cache entry |
@@ -66,6 +67,10 @@ CACHE_TTL=3600
 ```
 
 `CACHE_TTL` is in seconds and defaults to one hour. The cache key format is `url:<short_code>`. Redis credentials are optional for application startup, but caching will not work without valid Upstash REST credentials. Redis client failures are ignored by the cache helpers.
+
+The same Upstash Redis connection also backs link-creation rate limiting. `POST /api/shorten` allows five requests per client IP in each fixed 60-second window; further requests receive `429 Too Many Requests` with `Retry-After: 60`. The counter uses an atomic Redis Lua script and expires after the window. Rate-limit keys are shared across application instances using the same Redis database. Unlike cache operations, rate-limit Redis errors currently propagate and can prevent link creation.
+
+The client IP is taken from the first address in `X-Forwarded-For` when present, otherwise from the direct request connection. Only accept forwarded headers from a trusted proxy that overwrites this header; clients that can supply it directly could choose their own rate-limit identity.
 
 ## Run locally
 
@@ -92,27 +97,13 @@ docker build -f dockerfile -t linkdrop .
 docker run --rm -p 8000:8000 -e DATABASE_URL=sqlite:///./shortener.db linkdrop
 ```
 
-## Engineering roadmap
-
-The roadmap deliberately adds one operational concern at a time, then measures the result.
-
-| Milestone | Planned work | Evidence to capture |
-| --- | --- | --- |
-| **12 · Deploy early** | Add PostgreSQL migrations with Alembic; deploy the Dockerized API to Render; connect Neon Postgres. | Successful hosted health check and migration strategy |
-| **13 · Cache redirects** | Measure and refine the implemented Upstash URL cache, including TTL and invalidation behavior. | Cache hit rate and cold/warm latency |
-| **14 · Protect creation** | Add an atomic Redis rate limiter and `429` responses with `Retry-After`; document trusted proxy IP handling. | Rate-limit behavior under repeated requests |
-| **15 · Buffer click events** | Enqueue click events in Redis; add a token-protected `/internal/flush` batch endpoint and scheduled trigger. | Failure-path test and documented at-least-once delivery semantics |
-| **16 · Explain analytics** | Add focused statistics queries and inspect query plans and indexes. | `EXPLAIN ANALYZE` notes and query measurements |
-| **17 · Harden and automate** | Expand tests, add Ruff and GitHub Actions CI, and address URL length, schemes, loops, and flush authorization. | Passing CI checks and test coverage of failure paths |
-| **18 · Measure load** | Load test locally and cautiously against the hosted service. | Requests/sec, p95 latency, cache hit rate, and cold/warm comparison |
-
 ## Target deployment design
 
 ```mermaid
 flowchart LR
     User --> Render[Render · FastAPI Docker service]
     Render --> Neon[(Neon Postgres · pooled connection)]
-    Render --> Redis[(Upstash Redis · cache, limits, event buffer)]
+    Render --> Redis[(Upstash Redis · URL cache, create limits, event buffer)]
     Scheduler[External scheduled job] -->|authorized flush request| Render
 ```
 

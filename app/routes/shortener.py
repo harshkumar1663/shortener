@@ -10,6 +10,7 @@ from app.db import get_db
 from app.models import URL, Analytics
 from app.config import get_settings
 from app.cache import get_url_from_cache, set_url_in_cache, invalidate_cache
+from app.ratelimit import is_rate_limited
 
 router = APIRouter(prefix="/api", tags=["shortener"])
 settings = get_settings()
@@ -38,6 +39,15 @@ class URLResponse(BaseModel):
     class Config:
         from_attributes = True
 
+
+def get_client_ip(request: Request) -> str:
+    """Extract client IP, while respecting proxies"""
+    x_forwarded_for = request.headers.get("X-Forwarded-For")
+    if x_forwarded_for:
+        # The first IP in the comma-separated list is the original client
+        return x_forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
 def generate_short_code(length: int = 6) -> str:
     """Generate cryptographically secure random short code."""
     alphabet = string.ascii_letters + string.digits
@@ -54,8 +64,18 @@ def get_or_create_short_code(db: Session, length: int = 6) -> str:
 @router.post("/shorten", response_model=URLResponse, status_code=status.HTTP_201_CREATED)
 def create_short_url(
     url_data: URLCreate,
+    request: Request,
     db: Session = Depends(get_db),  
 ) -> URLResponse:
+    # Rate limit check
+    client_ip = get_client_ip(request)
+    if is_rate_limited(client_ip, limit= 5, window= 60):
+        raise HTTPException(
+            status_code = 429,
+            detail = "Rate limit exceeded: Max 5 per minute",
+            headers= {"Retry-After":"60"}
+        )
+    
     """Create a new short URL."""
     short_code = get_or_create_short_code(db, settings.short_code_length)
 
