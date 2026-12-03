@@ -4,7 +4,7 @@
 
 Linkdrop turns long URLs into compact links and records click activity for analytics. The project is being developed as a practical backend engineering exercise: start with a small, testable FastAPI service, then add caching, rate limiting, resilient event ingestion, and cloud deployment as distinct, measurable steps.
 
-> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching and rate limiting on link creation. Neon, the buffered click pipeline, and hosted deployment remain planned milestones.
+> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching, rate limiting on link creation, and Redis-buffered click events with a protected batch-flush endpoint. Neon and hosted deployment remain planned milestones.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -25,6 +25,7 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 - Cache short-code lookups in Upstash Redis with a configurable TTL; cache operations fail open so Redis errors fall back to the database.
 - Invalidate a short-code cache entry when its link is deleted.
 - Limit link creation to five requests per client IP per fixed 60-second window, using an atomic Redis counter.
+- Buffer redirect click events in Redis and persist batches of up to 100 events through a protected flush endpoint.
 - Run the API in a Docker container as a non-root user.
 - Exercise API behavior using pytest and an isolated in-memory SQLite database.
 
@@ -34,11 +35,14 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 flowchart LR
     Client -->|create, open, or delete link| API[FastAPI]
     API -->|URL lookup and create limit counter| Cache[(Upstash Redis)]
-    API -->|cache miss, click count, and analytics| DB[(SQLAlchemy database)]
+    API -->|cache miss| DB[(SQLAlchemy database)]
+    API -->|buffer click event| Cache
+    Cache -->|batch flush| API
+    API -->|click counts and analytics| DB
     API -->|analytics queries| DB
 ```
 
-Redirects check Redis for the code-to-URL mapping first and populate the cache after a database lookup. Click counts and analytics are still written to the database on every successful redirect, including cache hits, so caching currently avoids fetching the original URL from the database but does not remove the database write from the redirect path. Redis read, write, and delete errors are swallowed, allowing database fallback where possible.
+Redirects check Redis for the code-to-URL mapping first and populate the cache after a database lookup. Each successful redirect pushes click metadata to the Redis `clicks:buffer` list and returns without writing analytics to the database. The flush endpoint later increments link counters and inserts analytics rows in a batch. The displayed counter and persisted analytics can lag behind redirects until the buffer is flushed. Cache reads, writes, and deletes fail open; a failed event enqueue is also logged and the redirect still succeeds, which can lose that click event.
 
 ## API
 
@@ -52,6 +56,7 @@ Routes currently use the `/api` prefix.
 | `DELETE` | `/api/delete/{short_code}` | Delete a short link and invalidate its cache entry |
 | `GET` | `/api/analytics/{short_code}/summary` | Get totals, time windows, daily counts, and top referrers |
 | `GET` | `/api/analytics/{short_code}/clicks` | Retrieve paginated click details |
+| `POST` | `/api/analytics/internal/flush` | Persist up to 100 buffered click events; requires `X-Flush-Secret` |
 | `GET` | `/health` | Basic service health response |
 
 The current redirect uses HTTP `307`. The deployment plan calls for a `302` redirect and a `/healthz` health-check path; those changes are still outstanding.
@@ -71,6 +76,10 @@ CACHE_TTL=3600
 The same Upstash Redis connection also backs link-creation rate limiting. `POST /api/shorten` allows five requests per client IP in each fixed 60-second window; further requests receive `429 Too Many Requests` with `Retry-After: 60`. The counter uses an atomic Redis Lua script and expires after the window. Rate-limit keys are shared across application instances using the same Redis database. Unlike cache operations, rate-limit Redis errors currently propagate and can prevent link creation.
 
 The client IP is taken from the first address in `X-Forwarded-For` when present, otherwise from the direct request connection. Only accept forwarded headers from a trusted proxy that overwrites this header; clients that can supply it directly could choose their own rate-limit identity.
+
+## Click event flushing
+
+Redirect events are appended to the Redis list `clicks:buffer`. A scheduler or operator can call `POST /api/analytics/internal/flush` with the `X-Flush-Secret` header to process at most 100 events per request. The endpoint inserts analytics rows and updates each URL's click counter in the database. If database processing fails, it rolls back and attempts to put the batch back on the Redis list. This is best-effort recovery rather than guaranteed delivery: enqueue failures are swallowed, and Redis failures during flush or restoration can still lose events. The flush secret is currently hard-coded in the application and must be moved to a secret-backed setting before deployment.
 
 ## Run locally
 
@@ -104,15 +113,15 @@ flowchart LR
     User --> Render[Render · FastAPI Docker service]
     Render --> Neon[(Neon Postgres · pooled connection)]
     Render --> Redis[(Upstash Redis · URL cache, create limits, event buffer)]
-    Scheduler[External scheduled job] -->|authorized flush request| Render
+    Scheduler[External scheduled job · planned] -->|authorized flush request| Render
 ```
 
-Render, Neon, Upstash, and an external scheduler are the selected deployment components. The scheduler will call the protected flush endpoint every few minutes. This design is planned; no hosted URL or live service is claimed in this README yet.
+Render, Neon, Upstash, and an external scheduler are the selected deployment components. The protected flush endpoint is implemented; scheduling it every few minutes and deploying the service remain outstanding. No hosted URL or live service is claimed in this README yet.
 
 ## Design decisions and tradeoffs
 
 - **Random codes with collision checks:** Six characters from letters and digits provide compact links without exposing sequential database IDs. The current code checks for collisions before insertion and caps retries; a database uniqueness constraint remains the final safety net to add.
-- **Analytics alongside redirects for now:** Click counts and analytics still require a database write on each redirect, even when the URL mapping comes from Redis. Redis buffering is the planned improvement, with a processing-list pattern to avoid dropping events on flush failures.
+- **Buffered analytics:** Redirects enqueue events in Redis and flush them to the database in batches, reducing database work on the request path. Counters and analytics are eventually updated, and delivery is not guaranteed if Redis enqueue or restoration fails.
 - **Hashed IP field:** The current implementation stores a shortened SHA-256 digest rather than a plain IP. This is pseudonymization, not anonymization; retention and privacy policy still need explicit decisions before a public launch.
 - **Migrations before managed Postgres:** The MVP currently creates tables on application startup. Alembic migrations are planned before adopting Neon so schema changes can be applied deliberately.
 
@@ -140,7 +149,7 @@ requirements.txt
 
 ## Next checkpoint
 
-Replace startup table creation with Alembic migrations, add PostgreSQL driver support, and deploy the first Render instance backed by Neon. Then measure redirect latency and cache behavior against the deployed services.
+Move the flush secret into environment-backed configuration, add PostgreSQL driver support and Alembic migrations, and deploy the first Render instance backed by Neon with a scheduled flush job. Then measure redirect latency, cache behavior, and flush reliability against the deployed services.
 
 ---
 

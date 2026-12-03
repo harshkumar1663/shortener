@@ -1,12 +1,17 @@
 from datetime import datetime, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import status, APIRouter, Header, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 from pydantic import BaseModel
+import json
+from datetime import datetime
 
 from app.db import get_db
 from app.models import URL, Analytics
+from app.cache import client
+
+FLUSH_SECRET = "super-secret-flush-token"
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -27,6 +32,65 @@ class ClickDetail(BaseModel):
     referrer: Optional[str]
     user_agent: Optional[str]
     ip_hash: Optional[str]
+
+@router.post("/internal/flush")
+def flush_clicks(
+    x_flush_secret: str = Header(...),
+    db: Session = Depends(get_db)
+):
+    """Batch flush buffered clicks from Redis to DB"""
+    if x_flush_secret != FLUSH_SECRET:
+        raise HTTPException(
+            status_code= status.HTTP_403_FORBIDDEN,
+            detail= "Invalid secret"
+        )
+    batch_size = 100
+    events =  []
+
+    # Pop up to 100 items from buffer
+    for _ in range(batch_size):
+        item = client.lpop("clicks:buffer")
+        if not item:
+            break
+        events.append(json.loads(item))
+
+    if not events:
+        return {"status":"success",
+                "flushed":0}
+
+    try:
+        code_to_id = {}
+        codes = set(e["short_code"] for e in events)
+        urls = db.query(URL).filter(URL.short_code.in_(codes)).all()
+        for u in urls:
+            code_to_id[u.short_code] = u.id
+            # Bulk increment click counter for each URL
+            u.clicks += sum(1 for e in events if e["short_code"] == u.short_code)
+
+        analytics_objects = []
+        for e in events:
+            url_id = code_to_id.get(e["short_code"])
+            if url_id:
+                analytics_objects.append(Analytics(
+                    url_id=url_id,
+                    visited_at=datetime.fromisoformat(e["visited_at"]),
+                    referrer=e.get("referrer"),
+                    user_agent=e.get("user_agent"),
+                    ip_hash=e.get("ip_hash"),
+                ))
+
+        # Bulk insert into database
+        db.bulk_save_objects(analytics_objects)
+        db.commit()
+
+        return {"status": "success", "flushed": len(analytics_objects)}
+
+    except Exception as e:
+        db.rollback()
+        # SAFEGUARD: Push events back to Redis so they are not lost on failure
+        for e in reversed(events):
+            client.rpush("clicks:buffer", json.dumps(e))
+        raise HTTPException(status_code=500, detail=f"Flush failed, events restored: {str(e)}")
 
 
 @router.get("/{short_code}/summary", response_model=AnalyticsSummary)

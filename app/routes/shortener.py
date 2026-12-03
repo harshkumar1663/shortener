@@ -5,11 +5,13 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, HttpUrl, field_validator
 import time
+import json
+from datetime import datetime
 
 from app.db import get_db
 from app.models import URL, Analytics
 from app.config import get_settings
-from app.cache import get_url_from_cache, set_url_in_cache, invalidate_cache
+from app.cache import get_url_from_cache, set_url_in_cache, invalidate_cache, client
 from app.ratelimit import is_rate_limited
 
 router = APIRouter(prefix="/api", tags=["shortener"])
@@ -110,60 +112,38 @@ def redirect_to_original(
     t_cache = time.perf_counter() - t0
 
     # Cache hit
-    if original_url :
-        print(f"Cache HIT ({t_cache:.4f}s)")
-        if original_url == "__NOT FOUND__":
-            raise HTTPException(
-                status_code= 404,
-                detail="Short URL not found"
-            )
-
+    if original_url:
+        print(f"Cache HIT in {t_cache * 1000:.2f}ms")
+        if original_url == "__NOT_FOUND__":
+            raise HTTPException(status_code=404, detail="Short URL not found")
+    else:
+        print(f"Cache MISS in {t_cache * 1000:.2f}ms")
+        # Database Fallback
         url = db.query(URL).filter(URL.short_code == short_code).first()
         if not url:
+            set_url_in_cache(short_code, "__NOT_FOUND__")
             raise HTTPException(status_code=404, detail="Short URL not found")
 
-        # Increment click counter
-        url.clicks += 1
+        original_url = url.original_url
+        # Populate Cache
+        set_url_in_cache(short_code, original_url)
 
-        # Record analytics
-        analytics = Analytics(
-            url_id=url.id,
-            referrer=request.headers.get("referer"),
-            user_agent=request.headers.get("user-agent"),
-            ip_hash=hash_ip(request.client.host) if request.client else None,
-        )
-        db.add(analytics)
-        db.commit()
+    # 2. Buffer the click event in Redis (Day 15 Click Tracking Buffer)
+    # This pushes to 'clicks:buffer' instantly without touching the DB on redirect!
+    click_data = {
+        "short_code": short_code,
+        "visited_at": datetime.utcnow().isoformat(),
+        "referrer": request.headers.get("referer"),
+        "user_agent": request.headers.get("user-agent"),
+        "ip_hash": hash_ip(request.client.host) if request.client else None,
+    }
 
-        return RedirectResponse(url=url.original_url, status_code=307)
+    try:
+        client.rpush("clicks:buffer", json.dumps(click_data))
+    except Exception as e:
+        print(f"Redis buffer error: {e}")  # Fail-safe: never block a redirect
 
-    print(f"Cache MISS ({t_cache:.4f}s)")
-
-    # DB Fallback
-    t_db_start = time.perf_counter()
-    url = db.query(URL).filter(URL.short_code == short_code).first()
-    t_db = time.perf_counter() - t_db_start
-    print(f"DB Query took {t_db:.4f}s")
-
-    if not url:
-        # Negative caching: cache 404s for 60s to prevent DB hammering
-        set_url_in_cache(short_code, "__NOT_FOUND__")
-        raise HTTPException(status_code=404, detail="Short URL not found")
-
-    # 3. Populate Cache
-    set_url_in_cache(short_code, url.original_url)
-
-    # Increment click & record analytics
-    url.clicks += 1
-    db.add(Analytics(
-        url_id=url.id,
-        referrer=request.headers.get("referer"),
-        user_agent=request.headers.get("user-agent"),
-        ip_hash=hash_ip(request.client.host) if request.client else None,
-    ))
-    db.commit()
-
-    return RedirectResponse(url=url.original_url, status_code=307)
+    return RedirectResponse(url=original_url, status_code=307)
 
 
 @router.get("/info/{short_code}", response_model=URLResponse)
