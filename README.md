@@ -4,7 +4,7 @@
 
 Linkdrop turns long URLs into compact links and records click activity for analytics. The project is being developed as a practical backend engineering exercise: start with a small, testable FastAPI service, then add caching, rate limiting, resilient event ingestion, and cloud deployment as distinct, measurable steps.
 
-> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching, rate limiting on link creation, buffered click analytics, summary and detailed stats endpoints, and indexed analytics queries. The test suite is present. GitHub Actions CI is not active yet: `.github/workflows/ci.yml` is currently empty. Neon and hosted deployment remain planned milestones.
+> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching, rate limiting on link creation, buffered click analytics, summary and detailed stats endpoints, indexed analytics queries, and URL input hardening. Pytest coverage and GitHub Actions CI are in place; CI runs Ruff and the test suite on pushes and pull requests to `main` and `master`. Neon and hosted deployment remain planned milestones.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -30,6 +30,7 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 - Buffer redirect click events in Redis and persist batches of up to 100 events through a protected flush endpoint.
 - Run the API in a Docker container as a non-root user.
 - Exercise API behavior using pytest and an isolated in-memory SQLite database.
+- Run Ruff linting and pytest automatically in GitHub Actions for pushes and pull requests targeting `main` or `master`.
 
 ## Architecture
 
@@ -88,7 +89,7 @@ Redirect events are appended to the Redis list `clicks:buffer`. A scheduler or o
 
 `GET /api/analytics/stats/{short_code}` returns the short code, original URL, all-time click counter, daily click counts, and up to five referrers. The separate `/summary` endpoint returns period-based counts and unique visitors; `/clicks` provides paginated click metadata.
 
-The SQLAlchemy models define indexes for URL IDs and short codes, analytics IDs and timestamps, and a composite index on `(url_id, visited_at)`. The composite index supports analytics queries that filter events by link and time range. Tables are currently created with SQLAlchemy `create_all()` at startup; a migration system is still planned, so changes to existing deployed schemas need deliberate handling.
+The SQLAlchemy models define indexes for URL IDs and short codes, analytics IDs and timestamps, and a composite index on `(url_id, visited_at)`. The composite index supports analytics queries that filter events by link and time range, including the detailed stats endpoint. Tables are currently created with SQLAlchemy `create_all()` at startup; a migration system is still planned, so changes to existing deployed schemas need deliberate handling.
 
 ## Run locally
 
@@ -108,7 +109,7 @@ Run the current test suite:
 pytest -q
 ```
 
-The pytest suite uses an in-memory SQLite database and a mock Redis client. It covers link creation and redirects, analytics summary after flushing events, invalid URLs, rate limiting, and flush-endpoint authorization. GitHub Actions is not currently running these tests: `.github/workflows/ci.yml` is a zero-byte placeholder and needs a workflow definition before pushes or pull requests will trigger CI.
+The pytest suite uses an in-memory SQLite database and a mock Redis client. It covers link creation and redirects, analytics summary after flushing events, invalid URL schemes, rate limiting, and flush-endpoint authorization. GitHub Actions runs Ruff and pytest on pushes and pull requests targeting `main` or `master`. The detailed stats endpoint and index definitions are implemented; adding focused assertions for their response and query behavior would further strengthen regression coverage.
 
 ## Security notes
 
@@ -116,7 +117,7 @@ The pytest suite uses an in-memory SQLite database and a mock Redis client. It c
 - Short codes use Python's cryptographically secure random generator and are checked for collisions before insertion.
 - Link creation is limited to five requests per client IP per 60-second window using an atomic Redis counter. Redis failures in this rate limiter currently propagate and can prevent link creation.
 - Click records contain a truncated SHA-256 hash of the client IP rather than the raw address. This is pseudonymization, not anonymization.
-- The flush endpoint requires an `X-Flush-Secret` header, but its secret is hard-coded (`super-secret-flush-token`). Set a unique secret through environment-backed configuration before exposing the service.
+- The flush endpoint requires an `X-Flush-Secret` header and rejects incorrect values, but its secret is hard-coded (`super-secret-flush-token`). Move it to environment-backed configuration and set a unique secret before exposing the service.
 - The first `X-Forwarded-For` value is trusted when present. Only run behind a proxy that overwrites this header, or clients may spoof their rate-limit identity.
 - CORS is permissive when `DEBUG=true`; use `DEBUG=false` and an appropriate `BASE_URL` outside local development. The API does not otherwise provide user authentication or access control.
 
