@@ -5,7 +5,6 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 from pydantic import BaseModel
 import json
-from datetime import datetime
 
 from app.db import get_db
 from app.models import URL, Analytics
@@ -158,9 +157,6 @@ def get_analytics_summary(
         Analytics.visited_at >= start_date,
     )
 
-    # Total clicks in period
-    total_clicks = base_query.count()
-
     # Unique visitors (by IP hash)
     unique_visitors = base_query.with_entities(Analytics.ip_hash).distinct().count()
 
@@ -237,4 +233,3 @@ def get_click_details(
         )
         for c in clicks
     ]
-
