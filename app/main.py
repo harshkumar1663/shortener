@@ -1,16 +1,10 @@
-
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db import init_db, get_db
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-
-from app.db import init_db, get_db
-from app.routes import shortener, analytics
 from app.config import get_settings
+from app.db import init_db
+from app.routes import analytics, shortener
 
 
 @asynccontextmanager

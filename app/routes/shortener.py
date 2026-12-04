@@ -9,7 +9,7 @@ import json
 from datetime import datetime
 
 from app.db import get_db
-from app.models import URL, Analytics
+from app.models import URL
 from app.config import get_settings
 from app.cache import get_url_from_cache, set_url_in_cache, invalidate_cache, client
 from app.ratelimit import is_rate_limited
