@@ -23,11 +23,21 @@ class URLCreate(BaseModel):
     @field_validator("original_url")
     @classmethod
     def validate_url(cls, v:HttpUrl) -> HttpUrl:
-        # Block localhost/private IPs in production
-        if settings.debug is False:
-            hostname = str(v).split("://")[1].split("/")[0].split(":")[0]
-            if hostname in ("localhost", "127.0.0.1", "0.0.0.0") or hostname.startswith("192.168."):
-                raise ValueError("Local URLs not allowed in production")
+        url_str = str(v)
+
+        # 1. Block dangerous schemes (e.g. javascript:, data:)
+        if not url_str.startswith(("http://", "https://")):
+            raise ValueError("Only HTTP and HTTPS URLs are allowed")
+
+        # 2. Block self-referencing redirect loops (pointing to our own base domain)
+        settings = get_settings()
+        if settings.base_url in url_str:
+            raise ValueError("Redirect loops to the shortener domain are not allowed")
+
+        # 3. Cap URL length (prevent buffer overflow / DB bloat attacks)
+        if len(url_str) > 2048:
+            raise ValueError("URL exceeds maximum length of 2048 characters")
+
         return v
 
 

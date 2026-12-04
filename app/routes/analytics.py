@@ -33,6 +33,51 @@ class ClickDetail(BaseModel):
     user_agent: Optional[str]
     ip_hash: Optional[str]
 
+@router.get("/stats/{short_code}")
+def get_url_stats(
+    short_code: str,
+    db: Session= Depends(get_db)
+):
+    """Get detailed stats for a short URL"""
+    url = db.query(URL).filter(
+        URL.short_code == short_code
+    ).first()
+    if not url:
+        raise HTTPException(
+            status_code=404,
+            detail= "Short URL not found"
+        )
+    daily_clicks = (
+        db.query(
+            func.date(Analytics.visited_at).label("click_date"),
+            func.count(Analytics.id).label("count"),
+        ).filter(Analytics.url_id == url.id)
+        .group_by(func.date(Analytics.visited_at))
+        .order_by(func.date(Analytics.visited_at))
+        .all()
+    )
+
+    top_referrers =  (
+        db.query(
+            Analytics.referrer,
+            func.count(Analytics.id).label("count"),
+        )
+        .filter(Analytics.url_id == url.id, Analytics.referrer.isnot(None))
+        .group_by(Analytics.referrer)
+        .order_by(desc("count"))
+        .limit(5)
+        .all()
+    )
+
+    return {
+        "short_code": url.short_code,
+        "original_url": url.original_url,
+        "total_clicks": url.clicks,
+        "daily_clicks": [{"date": str(d.click_date), "clicks": d.count} for d in daily_clicks],
+        "top_referrers": [{"referrer": r.referrer, "count": r.count} for r in top_referrers],
+    }
+
+
 @router.post("/internal/flush")
 def flush_clicks(
     x_flush_secret: str = Header(...),

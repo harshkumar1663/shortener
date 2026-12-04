@@ -4,7 +4,7 @@
 
 Linkdrop turns long URLs into compact links and records click activity for analytics. The project is being developed as a practical backend engineering exercise: start with a small, testable FastAPI service, then add caching, rate limiting, resilient event ingestion, and cloud deployment as distinct, measurable steps.
 
-> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching, rate limiting on link creation, and Redis-buffered click events with a protected batch-flush endpoint. Neon and hosted deployment remain planned milestones.
+> **Project status:** The FastAPI and SQLAlchemy MVP includes Upstash Redis URL caching, rate limiting on link creation, buffered click analytics, summary and detailed stats endpoints, and indexed analytics queries. The test suite is present. GitHub Actions CI is not active yet: `.github/workflows/ci.yml` is currently empty. Neon and hosted deployment remain planned milestones.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -20,7 +20,9 @@ A redirect endpoint looks simple until it has to be fast, observable, and depend
 - Create a short link with a cryptographically random six-character code.
 - Redirect short links and record a click, timestamp, referrer, user agent, and a truncated SHA-256 IP hash.
 - Query click summaries, daily activity, referrers, and paginated click details.
-- Validate submitted URLs with Pydantic's `HttpUrl` type and reject selected local host addresses when debug mode is disabled.
+- Retrieve detailed per-link statistics, including total clicks, daily click counts, and top referrers.
+- Use database indexes on short codes and analytics lookup/time fields to support redirect and stats queries.
+- Validate submitted URLs as HTTP or HTTPS, reject URLs containing the configured base URL, and enforce a 2,048-character limit.
 - Run against SQLite by default, with the database URL configurable for other SQLAlchemy-supported databases.
 - Cache short-code lookups in Upstash Redis with a configurable TTL; cache operations fail open so Redis errors fall back to the database.
 - Invalidate a short-code cache entry when its link is deleted.
@@ -56,6 +58,7 @@ Routes currently use the `/api` prefix.
 | `DELETE` | `/api/delete/{short_code}` | Delete a short link and invalidate its cache entry |
 | `GET` | `/api/analytics/{short_code}/summary` | Get totals, time windows, daily counts, and top referrers |
 | `GET` | `/api/analytics/{short_code}/clicks` | Retrieve paginated click details |
+| `GET` | `/api/analytics/stats/{short_code}` | Get the original URL, total clicks, daily counts, and up to five top referrers |
 | `POST` | `/api/analytics/internal/flush` | Persist up to 100 buffered click events; requires `X-Flush-Secret` |
 | `GET` | `/health` | Basic service health response |
 
@@ -81,6 +84,12 @@ The client IP is taken from the first address in `X-Forwarded-For` when present,
 
 Redirect events are appended to the Redis list `clicks:buffer`. A scheduler or operator can call `POST /api/analytics/internal/flush` with the `X-Flush-Secret` header to process at most 100 events per request. The endpoint inserts analytics rows and updates each URL's click counter in the database. If database processing fails, it rolls back and attempts to put the batch back on the Redis list. This is best-effort recovery rather than guaranteed delivery: enqueue failures are swallowed, and Redis failures during flush or restoration can still lose events. The flush secret is currently hard-coded in the application and must be moved to a secret-backed setting before deployment.
 
+## Stats and database indexes
+
+`GET /api/analytics/stats/{short_code}` returns the short code, original URL, all-time click counter, daily click counts, and up to five referrers. The separate `/summary` endpoint returns period-based counts and unique visitors; `/clicks` provides paginated click metadata.
+
+The SQLAlchemy models define indexes for URL IDs and short codes, analytics IDs and timestamps, and a composite index on `(url_id, visited_at)`. The composite index supports analytics queries that filter events by link and time range. Tables are currently created with SQLAlchemy `create_all()` at startup; a migration system is still planned, so changes to existing deployed schemas need deliberate handling.
+
 ## Run locally
 
 ```bash
@@ -98,6 +107,18 @@ Run the current test suite:
 ```bash
 pytest -q
 ```
+
+The pytest suite uses an in-memory SQLite database and a mock Redis client. It covers link creation and redirects, analytics summary after flushing events, invalid URLs, rate limiting, and flush-endpoint authorization. GitHub Actions is not currently running these tests: `.github/workflows/ci.yml` is a zero-byte placeholder and needs a workflow definition before pushes or pull requests will trigger CI.
+
+## Security notes
+
+- Submitted destinations are validated as HTTP or HTTPS URLs, capped at 2,048 characters, and checked against the configured shortener base URL to prevent redirect loops.
+- Short codes use Python's cryptographically secure random generator and are checked for collisions before insertion.
+- Link creation is limited to five requests per client IP per 60-second window using an atomic Redis counter. Redis failures in this rate limiter currently propagate and can prevent link creation.
+- Click records contain a truncated SHA-256 hash of the client IP rather than the raw address. This is pseudonymization, not anonymization.
+- The flush endpoint requires an `X-Flush-Secret` header, but its secret is hard-coded (`super-secret-flush-token`). Set a unique secret through environment-backed configuration before exposing the service.
+- The first `X-Forwarded-For` value is trusted when present. Only run behind a proxy that overwrites this header, or clients may spoof their rate-limit identity.
+- CORS is permissive when `DEBUG=true`; use `DEBUG=false` and an appropriate `BASE_URL` outside local development. The API does not otherwise provide user authentication or access control.
 
 The Docker build file is named `dockerfile` in this repository. Build and run it with:
 
@@ -120,7 +141,7 @@ Render, Neon, Upstash, and an external scheduler are the selected deployment com
 
 ## Design decisions and tradeoffs
 
-- **Random codes with collision checks:** Six characters from letters and digits provide compact links without exposing sequential database IDs. The current code checks for collisions before insertion and caps retries; a database uniqueness constraint remains the final safety net to add.
+- **Random codes with collision checks:** Six characters from letters and digits provide compact links without exposing sequential database IDs. The current code checks for collisions before insertion and caps retries; the database also enforces uniqueness on `short_code`.
 - **Buffered analytics:** Redirects enqueue events in Redis and flush them to the database in batches, reducing database work on the request path. Counters and analytics are eventually updated, and delivery is not guaranteed if Redis enqueue or restoration fails.
 - **Hashed IP field:** The current implementation stores a shortened SHA-256 digest rather than a plain IP. This is pseudonymization, not anonymization; retention and privacy policy still need explicit decisions before a public launch.
 - **Migrations before managed Postgres:** The MVP currently creates tables on application startup. Alembic migrations are planned before adopting Neon so schema changes can be applied deliberately.
