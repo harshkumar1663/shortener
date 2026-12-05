@@ -1,17 +1,17 @@
 import secrets
 import string
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, HttpUrl, field_validator
-import time
 import json
 from datetime import datetime
 
 from app.db import get_db
 from app.models import URL
 from app.config import get_settings
-from app.cache import get_url_from_cache, set_url_in_cache, invalidate_cache, client
+from app.cache import get_local_url, remember_local_url, set_url_in_cache, invalidate_cache, client
 from app.ratelimit import is_rate_limited
 
 router = APIRouter(prefix="/api", tags=["shortener"])
@@ -65,14 +65,6 @@ def generate_short_code(length: int = 6) -> str:
     alphabet = string.ascii_letters + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
-def get_or_create_short_code(db: Session, length: int = 6) -> str:
-    """Generate unique short code with collision handling."""
-    for _ in range(10):  # Max 10 attempts
-        code = generate_short_code(length)
-        if not db.query(URL).filter(URL.short_code == code).first():
-            return code
-    raise HTTPException(500, "Unable to generate unique short code")
-
 @router.post("/shorten", response_model=URLResponse, status_code=status.HTTP_201_CREATED)
 def create_short_url(
     url_data: URLCreate,
@@ -88,23 +80,36 @@ def create_short_url(
             headers= {"Retry-After":"60"}
         )
     
-    """Create a new short URL."""
-    short_code = get_or_create_short_code(db, settings.short_code_length)
+    """Create a new short URL with one database round trip in the usual case."""
+    # Let the unique constraint arbitrate collisions instead of querying before
+    # every insert. A collision is exceptionally unlikely with six random chars.
+    original_url = str(url_data.original_url)
+    for attempt in range(10):
+        short_code = generate_short_code(settings.short_code_length)
+        created_at = datetime.utcnow()
+        url = URL(
+            original_url=original_url,
+            short_code=short_code,
+            created_at=created_at,
+            clicks=0,
+        )
+        db.add(url)
+        try:
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+            if attempt == 9:
+                raise HTTPException(500, "Unable to generate unique short code")
 
-    url = URL(
-        original_url=str(url_data.original_url),
-        short_code=short_code,
-    )
-    db.add(url)
-    db.commit()
-    db.refresh(url)
+    remember_local_url(short_code, original_url)
 
     return URLResponse(
-        short_code=url.short_code,
-        short_url=f"{settings.base_url}/{url.short_code}",
-        original_url=url.original_url,
-        clicks=url.clicks,
-        created_at=url.created_at.isoformat(),
+        short_code=short_code,
+        short_url=f"{settings.base_url}/api/{short_code}",
+        original_url=original_url,
+        clicks=0,
+        created_at=created_at.isoformat(),
     )
 
 
@@ -112,31 +117,18 @@ def create_short_url(
 def redirect_to_original(
     short_code: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
-    """Redirect short code to original URL + record analytics."""
-    t0 = time.perf_counter()
-
-    # Check warm cache first
-    original_url= get_url_from_cache(short_code)
-    t_cache = time.perf_counter() - t0
-
-    # Cache hit
-    if original_url:
-        print(f"Cache HIT in {t_cache * 1000:.2f}ms")
-        if original_url == "__NOT_FOUND__":
-            raise HTTPException(status_code=404, detail="Short URL not found")
-    else:
-        print(f"Cache MISS in {t_cache * 1000:.2f}ms")
-        # Database Fallback
+    """Resolve locally and send the redirect before best-effort Redis work."""
+    original_url = get_local_url(short_code)
+    if original_url is None:
         url = db.query(URL).filter(URL.short_code == short_code).first()
         if not url:
-            set_url_in_cache(short_code, "__NOT_FOUND__")
             raise HTTPException(status_code=404, detail="Short URL not found")
-
         original_url = url.original_url
-        # Populate Cache
-        set_url_in_cache(short_code, original_url)
+        remember_local_url(short_code, original_url)
+        background_tasks.add_task(set_url_in_cache, short_code, original_url)
 
     # 2. Buffer the click event in Redis (Day 15 Click Tracking Buffer)
     # This pushes to 'clicks:buffer' instantly without touching the DB on redirect!
@@ -148,12 +140,16 @@ def redirect_to_original(
         "ip_hash": hash_ip(request.client.host) if request.client else None,
     }
 
+    background_tasks.add_task(enqueue_click, click_data)
+
+    return RedirectResponse(url=original_url, status_code=307)
+
+
+def enqueue_click(click_data: dict) -> None:
     try:
         client.rpush("clicks:buffer", json.dumps(click_data))
     except Exception as e:
-        print(f"Redis buffer error: {e}")  # Fail-safe: never block a redirect
-
-    return RedirectResponse(url=original_url, status_code=307)
+        print(f"Redis buffer error: {e}")
 
 
 @router.get("/info/{short_code}", response_model=URLResponse)
@@ -165,7 +161,7 @@ def get_url_info(short_code: str, db: Session = Depends(get_db)) -> URLResponse:
 
     return URLResponse(
         short_code=url.short_code,
-        short_url=f"{settings.base_url}/{url.short_code}",
+        short_url=f"{settings.base_url}/api/{url.short_code}",
         original_url=url.original_url,
         clicks=url.clicks,
         created_at=url.created_at.isoformat(),

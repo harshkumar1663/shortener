@@ -1,18 +1,18 @@
-"""
- - Atomic: INCR + EXPIRE happen together.
-No chance of a race condition where the 
-key is incremented but the expiration is 
-missed (which would cause a memory leak).
- - Time-based: By using int(time.time() / 60),
-we create a key that changes every minute,
-naturally enforcing the rate limit per minute.
-"""
+"""Fixed-window link-creation rate limiter."""
 
+import threading
 import time
-from app.cache import client
 
-# KEYS[1] = the unique key for this IP and minute.
-# ARGV[1] = the TTL in seconds.
+from app.cache import client
+from app.config import get_settings
+
+_lock = threading.Lock()
+_windows: dict[tuple[str, int, int], int] = {}
+
+
+def reset_local_rate_limits() -> None:
+    with _lock:
+        _windows.clear()
 
 LUA_LIMITER = """
 local current = redis.call("INCR", KEYS[1])
@@ -22,25 +22,23 @@ end
 return current
 """
 
-def is_rate_limited(
-        ip: str,
-        limit: int=5,
-        window:int = 60
-) -> bool:
-    """True if IP has exceeded the limit"""
-    # Timestamp for the current minute
-    minute = int(time.time()/ window)
-    key = f"limit:{ip}:{minute}"
 
-    # client.eval is provided by the redis-py library
-    # The '1' means we are passing 1 key (KEYS[1])
+def is_rate_limited(ip: str, limit: int = 5, window: int = 60) -> bool:
+    """Return whether this IP has exceeded its fixed-window request limit."""
+    settings = get_settings()
+    minute = int(time.time() / window)
 
-    count = client.eval(
-        LUA_LIMITER,
-        keys=[key],
-        args=[window]
-    )
+    if settings.rate_limit_backend.lower() == "redis":
+        key = f"limit:{ip}:{minute}"
+        return client.eval(LUA_LIMITER, keys=[key], args=[window]) > limit
 
-
-    return count > limit
-
+    key = (ip, minute, window)
+    with _lock:
+        # Drop expired windows occasionally to keep this process-local map small.
+        if len(_windows) > 10_000:
+            expired = [entry for entry in _windows if entry[1] < minute]
+            for entry in expired:
+                _windows.pop(entry, None)
+        count = _windows.get(key, 0) + 1
+        _windows[key] = count
+        return count > limit

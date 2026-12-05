@@ -6,7 +6,7 @@ from sqlalchemy import func, desc
 from pydantic import BaseModel
 import json
 
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.models import URL, Analytics
 from app.cache import client
 
@@ -88,6 +88,11 @@ def flush_clicks(
             status_code= status.HTTP_403_FORBIDDEN,
             detail= "Invalid secret"
         )
+    return flush_click_batch(db)
+
+
+def flush_click_batch(db: Session) -> dict:
+    """Persist one batch of buffered click events."""
     batch_size = 100
     events =  []
 
@@ -135,6 +140,15 @@ def flush_clicks(
         for e in reversed(events):
             client.rpush("clicks:buffer", json.dumps(e))
         raise HTTPException(status_code=500, detail=f"Flush failed, events restored: {str(e)}")
+
+
+def flush_buffered_clicks() -> int:
+    """Flush one batch using an independent session for the periodic worker."""
+    db = SessionLocal()
+    try:
+        return flush_click_batch(db)["flushed"]
+    finally:
+        db.close()
 
 
 @router.get("/{short_code}/summary", response_model=AnalyticsSummary)

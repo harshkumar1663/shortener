@@ -45,7 +45,7 @@ flowchart LR
     API -->|analytics queries| DB
 ```
 
-Redirects check Redis for the code-to-URL mapping first and populate the cache after a database lookup. Each successful redirect pushes click metadata to the Redis `clicks:buffer` list and returns without writing analytics to the database. The flush endpoint later increments link counters and inserts analytics rows in a batch. The displayed counter and persisted analytics can lag behind redirects until the buffer is flushed. Cache reads, writes, and deletes fail open; a failed event enqueue is also logged and the redirect still succeeds, which can lose that click event.
+Redirects use a bounded process-local cache and query the database on a local cache miss. Redis cache warming and click-event enqueueing run after the redirect response is sent. The app automatically flushes up to 100 buffered events every 15 seconds by default; set `ANALYTICS_FLUSH_INTERVAL_SECONDS` to change the interval. The protected flush endpoint remains available for manual runs. The displayed counter and persisted analytics can lag behind redirects until the next flush. A failed event enqueue is logged and the redirect still succeeds, which can lose that click event.
 
 ## API
 
@@ -77,7 +77,7 @@ CACHE_TTL=3600
 
 `CACHE_TTL` is in seconds and defaults to one hour. The cache key format is `url:<short_code>`. Redis credentials are optional for application startup, but caching will not work without valid Upstash REST credentials. Redis client failures are ignored by the cache helpers.
 
-The same Upstash Redis connection also backs link-creation rate limiting. `POST /api/shorten` allows five requests per client IP in each fixed 60-second window; further requests receive `429 Too Many Requests` with `Retry-After: 60`. The counter uses an atomic Redis Lua script and expires after the window. Rate-limit keys are shared across application instances using the same Redis database. Unlike cache operations, rate-limit Redis errors currently propagate and can prevent link creation.
+`POST /api/shorten` allows five requests per client IP in each fixed 60-second window; further requests receive `429 Too Many Requests` with `Retry-After: 60`. The default `RATE_LIMIT_BACKEND=memory` avoids a Redis network call during link creation. This limit is per worker process; set `RATE_LIMIT_BACKEND=redis` to use an atomic Redis counter shared across application instances.
 
 The client IP is taken from the first address in `X-Forwarded-For` when present, otherwise from the direct request connection. Only accept forwarded headers from a trusted proxy that overwrites this header; clients that can supply it directly could choose their own rate-limit identity.
 

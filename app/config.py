@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -15,6 +16,8 @@ class Settings(BaseSettings):
     cache_ttl: int = 3600
     upstash_redis_rest_url: str = ""
     upstash_redis_rest_token: str = ""
+    rate_limit_backend: str = "memory"
+    analytics_flush_interval_seconds: int = Field(default=15, ge=1)
 
     class Config:
         env_file = ".env"
