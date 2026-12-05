@@ -57,7 +57,7 @@ def create_app() -> FastAPI:
     # CORS for frontend integration
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"] if settings.debug else [settings.base_url],
+        allow_origins=["*"] if settings.debug else [settings.public_base_url],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

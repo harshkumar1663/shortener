@@ -30,7 +30,7 @@ class URLCreate(BaseModel):
 
         # 2. Block self-referencing redirect loops (pointing to our own base domain)
         settings = get_settings()
-        if settings.base_url in url_str:
+        if settings.public_base_url in url_str:
             raise ValueError("Redirect loops to the shortener domain are not allowed")
 
         # 3. Cap URL length (prevent buffer overflow / DB bloat attacks)
@@ -105,7 +105,7 @@ def create_short_url(
 
     return URLResponse(
         short_code=short_code,
-        short_url=f"{settings.base_url}/api/{short_code}",
+        short_url=f"{settings.public_base_url}/api/{short_code}",
         original_url=original_url,
         clicks=0,
         created_at=created_at.isoformat(),
@@ -160,7 +160,7 @@ def get_url_info(short_code: str, db: Session = Depends(get_db)) -> URLResponse:
 
     return URLResponse(
         short_code=url.short_code,
-        short_url=f"{settings.base_url}/api/{url.short_code}",
+        short_url=f"{settings.public_base_url}/api/{url.short_code}",
         original_url=url.original_url,
         clicks=url.clicks,
         created_at=url.created_at.isoformat(),

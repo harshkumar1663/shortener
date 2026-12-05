@@ -1,4 +1,4 @@
-from pydantic import AliasChoices, Field
+from pydantic import Field
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -9,10 +9,8 @@ class Settings(BaseSettings):
     app_name: str = "URL Shortener"
     debug: bool = False
     short_code_length: int = 6
-    base_url: str = Field(
-        default="http://localhost:8000",
-        validation_alias=AliasChoices("BASE_URL", "RENDER_EXTERNAL_URL"),
-    )
+    base_url: str = "http://localhost:8000"
+    render_external_url: str = ""
     port: int = 8000
     redis_url: str = "redis://localhost:6379"
     cache_ttl: int = 3600
@@ -21,6 +19,16 @@ class Settings(BaseSettings):
     rate_limit_backend: str = "memory"
     analytics_flush_interval_seconds: int = Field(default=15, ge=1)
     analytics_flush_secret: str = ""
+
+    @property
+    def public_base_url(self) -> str:
+        """Prefer an explicit public URL, then Render's injected service URL."""
+        configured = self.base_url.rstrip("/")
+        if configured and "localhost" not in configured and "127.0.0.1" not in configured:
+            return configured
+        if self.render_external_url:
+            return self.render_external_url.rstrip("/")
+        return configured
 
     class Config:
         env_file = ".env"
