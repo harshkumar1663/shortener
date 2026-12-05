@@ -9,8 +9,7 @@ import json
 from app.db import SessionLocal, get_db
 from app.models import URL, Analytics
 from app.cache import client
-
-FLUSH_SECRET = "super-secret-flush-token"
+from app.config import get_settings
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -83,7 +82,7 @@ def flush_clicks(
     db: Session = Depends(get_db)
 ):
     """Batch flush buffered clicks from Redis to DB"""
-    if x_flush_secret != FLUSH_SECRET:
+    if x_flush_secret != get_settings().analytics_flush_secret:
         raise HTTPException(
             status_code= status.HTTP_403_FORBIDDEN,
             detail= "Invalid secret"

@@ -67,15 +67,16 @@ The current redirect uses HTTP `307`. The deployment plan calls for a `302` redi
 
 ## Redis configuration
 
-The cache uses Upstash Redis over its REST API. Set these environment variables in `.env` or the deployment environment:
+The cache uses Upstash Redis over its REST API. Put these values in `.env` (copy `.env.example` to get started):
 
 ```dotenv
 UPSTASH_REDIS_REST_URL=https://your-database.upstash.io
 UPSTASH_REDIS_REST_TOKEN=your-token
 CACHE_TTL=3600
+ANALYTICS_FLUSH_SECRET=replace-with-a-long-random-secret
 ```
 
-`CACHE_TTL` is in seconds and defaults to one hour. The cache key format is `url:<short_code>`. Redis credentials are optional for application startup, but caching will not work without valid Upstash REST credentials. Redis client failures are ignored by the cache helpers.
+`CACHE_TTL` is in seconds and defaults to one hour. The cache key format is `url:<short_code>`. Redis credentials are optional for application startup, but caching will not work without valid Upstash REST credentials. Redis client failures are ignored by the cache helpers. Set a unique `ANALYTICS_FLUSH_SECRET` in `.env` to protect manual flush requests.
 
 `POST /api/shorten` allows five requests per client IP in each fixed 60-second window; further requests receive `429 Too Many Requests` with `Retry-After: 60`. The default `RATE_LIMIT_BACKEND=memory` avoids a Redis network call during link creation. This limit is per worker process; set `RATE_LIMIT_BACKEND=redis` to use an atomic Redis counter shared across application instances.
 
@@ -117,7 +118,7 @@ The pytest suite uses an in-memory SQLite database and a mock Redis client. It c
 - Short codes use Python's cryptographically secure random generator and are checked for collisions before insertion.
 - Link creation is limited to five requests per client IP per 60-second window using an atomic Redis counter. Redis failures in this rate limiter currently propagate and can prevent link creation.
 - Click records contain a truncated SHA-256 hash of the client IP rather than the raw address. This is pseudonymization, not anonymization.
-- The flush endpoint requires an `X-Flush-Secret` header and rejects incorrect values, but its secret is hard-coded (`super-secret-flush-token`). Move it to environment-backed configuration and set a unique secret before exposing the service.
+- The flush endpoint requires an `X-Flush-Secret` header and rejects incorrect values. Its secret is loaded from `ANALYTICS_FLUSH_SECRET` in `.env`.
 - The first `X-Forwarded-For` value is trusted when present. Only run behind a proxy that overwrites this header, or clients may spoof their rate-limit identity.
 - CORS is permissive when `DEBUG=true`; use `DEBUG=false` and an appropriate `BASE_URL` outside local development. The API does not otherwise provide user authentication or access control.
 
@@ -125,7 +126,7 @@ The Docker build file is named `dockerfile` in this repository. Build and run it
 
 ```bash
 docker build -f dockerfile -t linkdrop .
-docker run --rm -p 8000:8000 -e DATABASE_URL=sqlite:///./shortener.db linkdrop
+docker run --rm -p 8000:8000 --env-file .env linkdrop
 ```
 
 ## Target deployment design

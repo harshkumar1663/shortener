@@ -6,6 +6,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.main import create_app
 from app.db import get_db
+from app.config import get_settings
 from app.models import Base
 
 
@@ -84,7 +85,7 @@ def test_analytics_summary(client):
     # FLUSH buffer to DB so clicks are recorded
     client.post(
         "/api/analytics/internal/flush",
-        headers={"X-Flush-Secret": "super-secret-flush-token"}
+        headers={"X-Flush-Secret": get_settings().analytics_flush_secret}
     )
 
     # Check analytics
@@ -138,7 +139,7 @@ def test_flush_endpoint_auth(client_app):
     # With correct secret -> Success (200)
     resp = client_app.post(
         "/api/analytics/internal/flush",
-        headers={"X-Flush-Secret": "super-secret-flush-token"}
+        headers={"X-Flush-Secret": get_settings().analytics_flush_secret}
     )
     assert resp.status_code == 200
 

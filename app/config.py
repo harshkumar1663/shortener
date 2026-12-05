@@ -5,8 +5,6 @@ from functools import lru_cache
 
 
 class Settings(BaseSettings):
-    database_url: str= "sqlite:///./shortener.db"
-
     database_url: str = "sqlite:///./shortener.db"
     app_name: str = "URL Shortener"
     debug: bool = False
@@ -18,6 +16,7 @@ class Settings(BaseSettings):
     upstash_redis_rest_token: str = ""
     rate_limit_backend: str = "memory"
     analytics_flush_interval_seconds: int = Field(default=15, ge=1)
+    analytics_flush_secret: str = ""
 
     class Config:
         env_file = ".env"
