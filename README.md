@@ -104,6 +104,10 @@ uvicorn app.main:app --reload
 
 Open `http://localhost:8000/docs` for the interactive API docs. The default configuration uses `sqlite:///./shortener.db` and `http://localhost:8000` as the base URL.
 
+## Deploy on Render
+
+The root `render.yaml` configures the Python build, health check, and Uvicorn start command. For an existing Render service, set its Start Command to `uvicorn app.main:app --host 0.0.0.0 --port $PORT`; do not use `--reload`. The app uses Render's `RENDER_EXTERNAL_URL` when `BASE_URL` is not explicitly set, so generated links use the deployed URL. Configure a persistent PostgreSQL `DATABASE_URL` before using this as a production service; Render's local filesystem can be replaced during deploys. Upstash credentials are optional: without them, clicks are buffered in process memory and can be lost on restart.
+
 Run the current test suite:
 
 ```bash

@@ -72,7 +72,7 @@ def create_app() -> FastAPI:
     def health_check():
         return {"status": "ok", "service": settings.app_name}
 
-    @app.get("/", include_in_schema=False)
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend():
         return FileResponse(Path(__file__).parent / "static" / "index.html")
 
@@ -84,4 +84,4 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=get_settings().port)

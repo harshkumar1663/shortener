@@ -1,6 +1,7 @@
 import threading
 import time
-from collections import OrderedDict
+import json
+from collections import OrderedDict, deque
 
 from upstash_redis import Redis
 from app.config import get_settings
@@ -17,6 +18,11 @@ client = Redis(
 _local_urls: OrderedDict[str, tuple[str, float]] = OrderedDict()
 _local_lock = threading.Lock()
 _local_cache_size = 10_000
+_local_click_events: deque[dict] = deque()
+
+
+def redis_configured() -> bool:
+    return bool(settings.upstash_redis_rest_url and settings.upstash_redis_rest_token)
 
 
 def get_local_url(short_code: str) -> str | None:
@@ -41,6 +47,8 @@ def remember_local_url(short_code: str, long_url: str) -> None:
             _local_urls.popitem(last=False)
 
 def get_url_from_cache(short_code: str) -> str | None:
+    if not redis_configured():
+        return None
     try:
         return client.get(f"url:{short_code}")
     except Exception:
@@ -48,6 +56,8 @@ def get_url_from_cache(short_code: str) -> str | None:
 
 def set_url_in_cache(short_code: str, long_url: str):
     remember_local_url(short_code, long_url)
+    if not redis_configured():
+        return
     try:
         client.set(f"url:{short_code}", long_url, ex=settings.cache_ttl)
     except Exception:
@@ -56,7 +66,39 @@ def set_url_in_cache(short_code: str, long_url: str):
 def invalidate_cache(short_code: str):
     with _local_lock:
         _local_urls.pop(short_code, None)
+    if not redis_configured():
+        return
     try:
         client.delete(f"url:{short_code}")
     except Exception:
         pass
+
+
+def queue_click_event(event: dict) -> None:
+    if redis_configured():
+        client.rpush("clicks:buffer", json.dumps(event))
+        return
+    with _local_lock:
+        _local_click_events.append(event)
+
+
+def pop_click_events(limit: int) -> list[dict]:
+    if redis_configured():
+        events = []
+        for _ in range(limit):
+            item = client.lpop("clicks:buffer")
+            if not item:
+                break
+            events.append(json.loads(item))
+        return events
+    with _local_lock:
+        return [_local_click_events.popleft() for _ in range(min(limit, len(_local_click_events)))]
+
+
+def restore_click_events(events: list[dict]) -> None:
+    if redis_configured():
+        for event in reversed(events):
+            client.rpush("clicks:buffer", json.dumps(event))
+        return
+    with _local_lock:
+        _local_click_events.extendleft(reversed(events))

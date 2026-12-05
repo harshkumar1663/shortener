@@ -175,7 +175,5 @@ def mock_redis(monkeypatch):
 
     mock = MockClient()
     monkeypatch.setattr("app.ratelimit.client", mock)
-    monkeypatch.setattr("app.routes.shortener.client", mock)
-    monkeypatch.setattr("app.routes.analytics.client", mock)
     monkeypatch.setattr("app.cache.client", mock)
     yield mock

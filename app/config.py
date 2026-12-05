@@ -1,4 +1,4 @@
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -9,7 +9,11 @@ class Settings(BaseSettings):
     app_name: str = "URL Shortener"
     debug: bool = False
     short_code_length: int = 6
-    base_url: str = "http://localhost:8000"
+    base_url: str = Field(
+        default="http://localhost:8000",
+        validation_alias=AliasChoices("BASE_URL", "RENDER_EXTERNAL_URL"),
+    )
+    port: int = 8000
     redis_url: str = "redis://localhost:6379"
     cache_ttl: int = 3600
     upstash_redis_rest_url: str = ""

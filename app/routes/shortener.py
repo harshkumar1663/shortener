@@ -5,13 +5,12 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, HttpUrl, field_validator
-import json
 from datetime import datetime
 
 from app.db import get_db
 from app.models import URL
 from app.config import get_settings
-from app.cache import get_local_url, remember_local_url, set_url_in_cache, invalidate_cache, client
+from app.cache import get_local_url, remember_local_url, set_url_in_cache, invalidate_cache, queue_click_event
 from app.ratelimit import is_rate_limited
 
 router = APIRouter(prefix="/api", tags=["shortener"])
@@ -147,7 +146,7 @@ def redirect_to_original(
 
 def enqueue_click(click_data: dict) -> None:
     try:
-        client.rpush("clicks:buffer", json.dumps(click_data))
+        queue_click_event(click_data)
     except Exception as e:
         print(f"Redis buffer error: {e}")
 

@@ -4,11 +4,10 @@ from fastapi import status, APIRouter, Header, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 from pydantic import BaseModel
-import json
 
 from app.db import SessionLocal, get_db
 from app.models import URL, Analytics
-from app.cache import client
+from app.cache import pop_click_events, restore_click_events
 from app.config import get_settings
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
@@ -93,14 +92,7 @@ def flush_clicks(
 def flush_click_batch(db: Session) -> dict:
     """Persist one batch of buffered click events."""
     batch_size = 100
-    events =  []
-
-    # Pop up to 100 items from buffer
-    for _ in range(batch_size):
-        item = client.lpop("clicks:buffer")
-        if not item:
-            break
-        events.append(json.loads(item))
+    events = pop_click_events(batch_size)
 
     if not events:
         return {"status":"success",
@@ -136,8 +128,7 @@ def flush_click_batch(db: Session) -> dict:
     except Exception as e:
         db.rollback()
         # SAFEGUARD: Push events back to Redis so they are not lost on failure
-        for e in reversed(events):
-            client.rpush("clicks:buffer", json.dumps(e))
+        restore_click_events(events)
         raise HTTPException(status_code=500, detail=f"Flush failed, events restored: {str(e)}")
 
 
