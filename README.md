@@ -2,7 +2,7 @@
 
 Linkdrop is a lightweight URL shortener built with FastAPI. It creates short links, redirects visitors, and collects click analytics. The service and its browser frontend are deployed on Render.
 
-> **Live app:** Add the public Render URL here.
+> **Live app:** https://linkdrop-5ep9.onrender.com/
 
 ## Features
 
